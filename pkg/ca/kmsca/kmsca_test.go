@@ -142,6 +142,7 @@ func TestNewKMSCALogsPublicKeyError(t *testing.T) {
 }
 
 func TestNewKMSCAMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	rootKey, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	rootCert, _ := test.GenerateRootCAFromSigner(rootKey)
 	subKey, _ := mldsa.GenerateKey(mldsa.MLDSA65())

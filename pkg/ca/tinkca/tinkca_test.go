@@ -148,6 +148,7 @@ func TestNewTinkCA(t *testing.T) {
 }
 
 func TestNewTinkCAMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	aeskh, err := keyset.NewHandle(aead.AES256GCMKeyTemplate())
 	if err != nil {
 		t.Fatalf("error creating AEAD key handle: %v", err)

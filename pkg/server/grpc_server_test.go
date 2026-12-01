@@ -58,6 +58,7 @@ import (
 	"github.com/sigstore/fulcio/pkg/config"
 	"github.com/sigstore/fulcio/pkg/generated/protobuf"
 	"github.com/sigstore/fulcio/pkg/identity"
+	"github.com/sigstore/fulcio/pkg/test"
 	v1 "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
@@ -2061,6 +2062,7 @@ func TestAPIWithCSRChallengeRSA(t *testing.T) {
 
 // Tests API with ML-DSA keys, sent as a public key and as a CSR
 func TestAPIWithMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	emailSubject := "foo@example.com"
 	cfg, tok := newEmailConfigAndToken(t, emailSubject)
 
@@ -2111,6 +2113,7 @@ func TestAPIWithMLDSA(t *testing.T) {
 
 // Tests that ML-DSA keys are rejected when ML-DSA is not an allowed algorithm
 func TestAPIWithMLDSADisabled(t *testing.T) {
+	test.RequireMLDSA(t)
 	emailSubject := "foo@example.com"
 	cfg, tok := newEmailConfigAndToken(t, emailSubject)
 
@@ -2149,6 +2152,7 @@ func TestAPIWithMLDSADisabled(t *testing.T) {
 
 // Tests that an ML-DSA CA rejects classical keys and invalid ML-DSA proofs
 func TestAPIWithMLDSAInvalidRequest(t *testing.T) {
+	test.RequireMLDSA(t)
 	emailSubject := "foo@example.com"
 	cfg, tok := newEmailConfigAndToken(t, emailSubject)
 

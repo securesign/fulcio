@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sigstore/fulcio/pkg/test"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/sigstore/sigstore/pkg/signature/kms"
 	"github.com/sigstore/sigstore/pkg/signature/kms/fake"
@@ -520,6 +521,7 @@ func TestCreateCertificatesWithKeyMismatch(t *testing.T) {
 }
 
 func TestCreateCertificatesWithMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	originalInitKMS := InitKMS
 	defer func() { InitKMS = originalInitKMS }()
 
@@ -584,6 +586,7 @@ func TestCreateCertificatesWithMLDSA(t *testing.T) {
 }
 
 func TestCreateCertificatesWithMixedMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	originalInitKMS := InitKMS
 	defer func() { InitKMS = originalInitKMS }()
 
@@ -646,6 +649,7 @@ func TestCreateCertificatesWithMixedMLDSA(t *testing.T) {
 }
 
 func TestCreateCertificatesWithExistingMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	originalInitKMS := InitKMS
 	defer func() { InitKMS = originalInitKMS }()
 
@@ -771,6 +775,7 @@ func TestCreateCertificatesWithExistingMLDSA(t *testing.T) {
 }
 
 func TestInitKMSRejectsMLDSAWithAWS(t *testing.T) {
+	test.RequireMLDSA(t)
 	originalKmsGet := kmsGet
 	defer func() { kmsGet = originalKmsGet }()
 

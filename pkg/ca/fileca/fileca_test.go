@@ -20,6 +20,8 @@ import (
 	"crypto/ed25519"
 	"strings"
 	"testing"
+
+	"github.com/sigstore/fulcio/pkg/test"
 )
 
 const testKeyPass = `password123`
@@ -96,6 +98,7 @@ func TestCertUpdate(t *testing.T) {
 }
 
 func TestCertUpdateRejectsMLDSASwitch(t *testing.T) {
+	test.RequireMLDSA(t)
 	tests := []struct {
 		name    string
 		oldPair string
@@ -129,6 +132,7 @@ func TestCertUpdateRejectsMLDSASwitch(t *testing.T) {
 }
 
 func TestCertUpdateMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	ca, err := NewFileCA("testdata/mldsa-cert.pem", "testdata/mldsa-key.pem", testKeyPass, false)
 	if err != nil {
 		t.Fatalf("failed to load file CA from disk: %v", err)

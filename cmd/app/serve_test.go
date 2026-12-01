@@ -39,6 +39,7 @@ import (
 	"github.com/sigstore/fulcio/pkg/ca/ephemeralca"
 	"github.com/sigstore/fulcio/pkg/config"
 	"github.com/sigstore/fulcio/pkg/generated/protobuf"
+	"github.com/sigstore/fulcio/pkg/test"
 	v1 "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/spf13/viper"
@@ -543,26 +544,32 @@ func TestValidatePQCCertificateAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mldsaCA, err := ephemeralca.NewEphemeralMLDSACA()
-	if err != nil {
-		t.Fatal(err)
-	}
 	tests := []struct {
 		name      string
 		ca        certauth.CertificateAuthority
+		useMLDSA  bool
 		enablePQC bool
 		wantErr   string
 	}{
 		{name: "classical CA without flag", ca: classicalCA},
-		{name: "ML-DSA CA with flag", ca: mldsaCA, enablePQC: true},
-		{name: "ML-DSA CA without flag", ca: mldsaCA, wantErr: "ML-DSA CA keys require --experimental-enable-pqc"},
+		{name: "ML-DSA CA with flag", useMLDSA: true, enablePQC: true},
+		{name: "ML-DSA CA without flag", useMLDSA: true, wantErr: "ML-DSA CA keys require --experimental-enable-pqc"},
 		{name: "classical CA with flag", ca: classicalCA, enablePQC: true, wantErr: "--experimental-enable-pqc requires an ML-DSA CA key"},
 		{name: "CA without signer with flag", ca: signerlessCA{}, enablePQC: true, wantErr: "--experimental-enable-pqc requires an ML-DSA CA key"},
 		{name: "CA without signer without flag", ca: signerlessCA{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validatePQCCertificateAuthority(tt.ca, tt.enablePQC)
+			ca := tt.ca
+			if tt.useMLDSA {
+				test.RequireMLDSA(t)
+				var err error
+				ca, err = ephemeralca.NewEphemeralMLDSACA()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := validatePQCCertificateAuthority(ca, tt.enablePQC)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

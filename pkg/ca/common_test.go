@@ -120,6 +120,7 @@ func TestVerifyCertChain(t *testing.T) {
 }
 
 func TestVerifyCertChainMLDSA(t *testing.T) {
+	test.RequireMLDSA(t)
 	mldsaRootKey, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	mldsaRootCert, _ := test.GenerateRootCAFromSigner(mldsaRootKey)
 	mldsaSubKey, _ := mldsa.GenerateKey(mldsa.MLDSA65())

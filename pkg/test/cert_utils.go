@@ -18,13 +18,23 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"math/big"
+	"testing"
 	"time"
 )
+
+// RequireMLDSA skips tests that need ML-DSA, which the frozen v1.0.0 module lacks.
+func RequireMLDSA(t *testing.T) {
+	t.Helper()
+	if fips140.Version() == "v1.0.0" {
+		t.Skip("ML-DSA is unavailable in the frozen Go FIPS module v1.0.0")
+	}
+}
 
 /*
 To use:

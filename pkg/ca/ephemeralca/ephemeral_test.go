@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sigstore/fulcio/pkg/test"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 )
 
@@ -51,6 +52,7 @@ func TestNewEphemeralCA(t *testing.T) {
 }
 
 func TestNewEphemeralMLDSACA(t *testing.T) {
+	test.RequireMLDSA(t)
 	ca, err := NewEphemeralMLDSACA()
 	if err != nil {
 		t.Fatalf("unexpected error generating ephemeral ML-DSA CA: %v", err)

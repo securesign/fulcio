@@ -210,9 +210,6 @@ func TestDeterminePublicKeyAlgorithm(t *testing.T) {
 	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 
-	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	require.NoError(t, err)
-
 	tests := []struct {
 		name      string
 		publicKey crypto.PublicKey
@@ -235,7 +232,7 @@ func TestDeterminePublicKeyAlgorithm(t *testing.T) {
 		},
 		{
 			name:      "ML-DSA key",
-			publicKey: mldsaKey.Public(),
+			publicKey: (*mldsa.PublicKey)(nil),
 			want:      x509.MLDSA,
 		},
 		{
