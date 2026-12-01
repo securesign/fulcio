@@ -17,9 +17,28 @@ name: CI
 
 on:
   push:
-    branches: [ main, development ]
+    branches: [ main, 'release-*' ]
+    paths-ignore:
+      - 'Dockerfile.fulcio-server.rh'
+      - 'docker-compose*.yml'
+      - '.tekton/**'
+      - 'docs/**'
+      - 'examples/**'
+      - 'CODEOWNERS'
+      - '*.md'
+      - 'LICENSE'
+      - 'renovate.json'
   pull_request:
-    branches: [ main, development ]
+    paths-ignore:
+      - 'Dockerfile.fulcio-server.rh'
+      - 'docker-compose*.yml'
+      - '.tekton/**'
+      - 'docs/**'
+      - 'examples/**'
+      - 'CODEOWNERS'
+      - '*.md'
+      - 'LICENSE'
+      - 'renovate.json'
 
 permissions:
   contents: read
@@ -105,7 +124,7 @@ jobs:
           persist-credentials: false
 
       - name: Extract version of Go to use
-        run: echo "GOVERSION=$(awk -F 'golang:' 'NF>1 {split($2, a, /[-@]/); print a[1]; exit}' Dockerfile)" >> $GITHUB_ENV
+        run: echo "GOVERSION=$(awk '/^go /{print $2}' go.mod)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
