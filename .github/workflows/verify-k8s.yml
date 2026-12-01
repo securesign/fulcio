@@ -48,17 +48,18 @@ jobs:
     name: k8s manifest check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Extract version of Go to use
-        run: echo "GOVERSION=$(awk '/^go /{print $2}' go.mod)" >> $GITHUB_ENV
+        run: echo "GOVERSION=$(awk '/^go /{print $2}' go.mod)" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '${{ env.GOVERSION }}'
           check-latest: true
+          cache: false
 
       - name: Install kubeconform
         run: go install github.com/yannh/kubeconform/cmd/kubeconform@e65429b1e5990dd019ebb7b5642dcd22a3e9cd13 # v0.7.0
@@ -88,28 +89,29 @@ jobs:
       REGISTRY_NAME: registry.local
       REGISTRY_PORT: 5000
       KO_PREFIX: registry.local:5000/fulcio
-      INSECURE_REGISTRY: true
+      KO_DEFAULTBASEIMAGE: gcr.io/distroless/static-debian13:nonroot
       GIT_HASH: ${{ github.sha }}
       GIT_VERSION: test
       INSECURE_REGISTRY: true
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Extract version of Go to use
-        run: echo "GOVERSION=$(awk '/^go /{print $2}' go.mod)" >> $GITHUB_ENV
+        run: echo "GOVERSION=$(awk '/^go /{print $2}' go.mod)" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '${{ env.GOVERSION }}'
           check-latest: true
+          cache: false
 
       - uses: ko-build/setup-ko@61b4d1d396f5b2e7d6bb6fefdce3dc38d1a13445 # v0.10
 
       - name: Setup Cluster
-        uses: chainguard-dev/actions/setup-kind@f0be69916b439d0fcced2451b23d0f27cd46d545 # v1.6.26
+        uses: chainguard-dev/actions/setup-kind@a25ce483d875a46f4c837e85e32e0fda602693f5 # v1.8.1
         with:
           k8s-version: 1.35.x
           registry-authority: ${{ env.REGISTRY_NAME }}:${{ env.REGISTRY_PORT }}
@@ -244,4 +246,4 @@ jobs:
 
       - name: Collect diagnostics and upload
         if: ${{ failure() }}
-        uses: chainguard-dev/actions/kind-diag@f0be69916b439d0fcced2451b23d0f27cd46d545 # v1.6.26
+        uses: chainguard-dev/actions/kind-diag@a25ce483d875a46f4c837e85e32e0fda602693f5 # v1.8.1

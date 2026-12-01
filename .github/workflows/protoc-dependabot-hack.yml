@@ -7,6 +7,8 @@ on:  # yamllint disable-line rule:truthy
     branches:
       - never-trigger-this-dependabot-hack-workflow
 
+permissions: {}
+
 jobs:
 
   dependabot_hack:
@@ -15,4 +17,4 @@ jobs:
     steps:
       # update the version in these places manually when Dependabot proposes a change to it here:
       # 1. the version in main.yml used to install protoc
-      - uses: protocolbuffers/protobuf@35cd01f9fe9afbeea38cc7b979a3b6bfcde82c03 # v5.35.1-objectivec
+      - uses: protocolbuffers/protobuf@2c74169b34066ceb8ddb6b882fcb3fb32d737a55 # v36.2

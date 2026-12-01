@@ -39,7 +39,6 @@ import (
 	"github.com/sigstore/fulcio/pkg/identity"
 	"github.com/sigstore/fulcio/pkg/log"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
-	"github.com/sigstore/sigstore/pkg/cryptoutils/goodkey"
 	"github.com/sigstore/sigstore/pkg/signature"
 )
 
@@ -104,12 +103,7 @@ func (g *grpcaCAServer) CreateSigningCertificate(ctx context.Context, request *f
 			return nil, handleFulcioGRPCError(ctx, codes.InvalidArgument, err, invalidCSR)
 		}
 
-		// Parse public key and check for weak key parameters
 		publicKey = csr.PublicKey
-		if err := goodkey.ValidatePubKey(publicKey); err != nil {
-			return nil, handleFulcioGRPCError(ctx, codes.InvalidArgument, err, insecurePublicKey)
-		}
-
 		if err := csr.CheckSignature(); err != nil {
 			return nil, handleFulcioGRPCError(ctx, codes.InvalidArgument, err, invalidSignature)
 		}
@@ -132,13 +126,9 @@ func (g *grpcaCAServer) CreateSigningCertificate(ctx context.Context, request *f
 			proofOfPossession = request.GetPublicKeyRequest().ProofOfPossession
 		}
 
-		// Parse public key and check for weak parameters
 		publicKey, err = challenges.ParsePublicKey(pubKeyContent)
 		if err != nil {
 			return nil, handleFulcioGRPCError(ctx, codes.InvalidArgument, err, invalidPublicKey)
-		}
-		if err := goodkey.ValidatePubKey(publicKey); err != nil {
-			return nil, handleFulcioGRPCError(ctx, codes.InvalidArgument, err, insecurePublicKey)
 		}
 
 		proofOfPossessionAlgo, err := signature.GetDefaultAlgorithmDetails(publicKey)
@@ -333,6 +323,8 @@ func getHashFuncForSignatureAlgorithm(signatureAlgorithm x509.SignatureAlgorithm
 	case x509.SHA512WithRSA:
 		return crypto.SHA512, nil
 	case x509.PureEd25519:
+		return crypto.Hash(0), nil
+	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
 		return crypto.Hash(0), nil
 	}
 	return crypto.Hash(0), fmt.Errorf("unrecognized signature algorithm: %s", signatureAlgorithm)

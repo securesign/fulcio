@@ -32,9 +32,10 @@ import (
 	ctclient "github.com/google/certificate-transparency-go/client"
 	grpcmw "github.com/grpc-ecosystem/go-grpc-middleware"
 	grpc_zap "github.com/grpc-ecosystem/go-grpc-middleware/logging/zap"
+	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
-	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sigstore/fulcio/internal/tlspolicy"
 	"github.com/sigstore/fulcio/pkg/ca"
 	"github.com/sigstore/fulcio/pkg/config"
 	gw "github.com/sigstore/fulcio/pkg/generated/protobuf"
@@ -59,6 +60,7 @@ type grpcServer struct {
 	grpcServerEndpoint string
 	caService          gw.CAServer
 	tlsCertWatcher     *fsnotify.Watcher
+	serverMetrics      *grpc_prometheus.ServerMetrics
 }
 
 func PassFulcioConfigThruContext(cfg *config.FulcioConfig) grpc.UnaryServerInterceptor {
@@ -106,7 +108,7 @@ func newCachedTLSCert(certPath, keyPath string) (*cachedTLSCert, error) {
 					return
 				}
 				if event.Has(fsnotify.Write) {
-					log.Logger.Info("fsnotify grpc-tls-certificate write event detected")
+					log.Logger.Info("fsnotify tls-certificate write event detected")
 					if err := cachedTLSCert.UpdateCertificate(); err != nil {
 						log.Logger.Error(err)
 					}
@@ -115,7 +117,7 @@ func newCachedTLSCert(certPath, keyPath string) (*cachedTLSCert, error) {
 				if !ok {
 					return
 				}
-				log.Logger.Error("fsnotify grpc-tls-certificate error:", err)
+				log.Logger.Error("fsnotify tls-certificate error:", err)
 			}
 		}
 	}()
@@ -141,24 +143,38 @@ func (c *cachedTLSCert) UpdateCertificate() error {
 
 	cert, err := tls.LoadX509KeyPair(c.certPath, c.keyPath)
 	if err != nil {
-		return fmt.Errorf("loading GRPC tls certificate and key file: %w", err)
+		return fmt.Errorf("loading tls certificate and key file: %w", err)
 	}
 
 	c.cert = &cert
 	return nil
 }
 
-func (c *cachedTLSCert) GRPCCreds() grpc.ServerOption {
-	return grpc.Creds(credentials.NewTLS(&tls.Config{
+// tlsConfig builds a *tls.Config that serves the watched certificate under the
+// supplied policy. nextProtos advertises the ALPN protocol list (nil for gRPC,
+// which negotiates HTTP/2 via its own credentials).
+func (c *cachedTLSCert) tlsConfig(p tlspolicy.Policy, nextProtos []string) *tls.Config {
+	/* #nosec G402 */ // MinVersion is a variable, but tlspolicy.ParseVersion constrains it to TLS 1.2 or 1.3 and callers default it to a literal >= TLS 1.2, so it is never below the G402 floor.
+	return &tls.Config{
 		GetCertificate: func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return c.GetCertificate(), nil
 		},
-		MinVersion: tls.VersionTLS13,
-	}))
+		MinVersion:   p.MinVersion,
+		CipherSuites: p.CipherSuites,
+		NextProtos:   nextProtos,
+	}
+}
+
+func (c *cachedTLSCert) GRPCCreds(p tlspolicy.Policy) grpc.ServerOption {
+	return grpc.Creds(credentials.NewTLS(c.tlsConfig(p, nil)))
 }
 
 func createGRPCServer(cfg *config.FulcioConfig, ctClient *ctclient.LogClient, baseca ca.CertificateAuthority, algorithmRegistry *signature.AlgorithmRegistryConfig, ip identity.IssuerPool) (*grpcServer, error) {
 	logger, opts := log.SetupGRPCLogging()
+
+	grpcMetrics := grpc_prometheus.NewServerMetrics(
+		grpc_prometheus.WithServerHandlingTimeHistogram(),
+	)
 
 	serverOpts := []grpc.ServerOption{
 		grpc.UnaryInterceptor(
@@ -167,7 +183,7 @@ func createGRPCServer(cfg *config.FulcioConfig, ctClient *ctclient.LogClient, ba
 				middleware.UnaryRequestID(middleware.UseXRequestIDMetadataOption(true), middleware.XRequestMetadataLimitOption(128)),
 				grpc_zap.UnaryServerInterceptor(logger, opts...),
 				PassFulcioConfigThruContext(cfg),
-				grpc_prometheus.UnaryServerInterceptor,
+				grpcMetrics.UnaryServerInterceptor(),
 			)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle: viper.GetDuration("idle-connection-timeout"),
@@ -182,8 +198,13 @@ func createGRPCServer(cfg *config.FulcioConfig, ctClient *ctclient.LogClient, ba
 			return nil, err
 		}
 
+		policy, err := resolveTLSPolicy()
+		if err != nil {
+			return nil, err
+		}
+
 		tlsCertWatcher = cachedTLSCert.Watcher
-		serverOpts = append(serverOpts, cachedTLSCert.GRPCCreds())
+		serverOpts = append(serverOpts, cachedTLSCert.GRPCCreds(policy))
 	}
 
 	myServer := grpc.NewServer(serverOpts...)
@@ -195,14 +216,19 @@ func createGRPCServer(cfg *config.FulcioConfig, ctClient *ctclient.LogClient, ba
 	gw.RegisterCAServer(myServer, grpcCAServer)
 
 	grpcServerEndpoint := fmt.Sprintf("%s:%s", viper.GetString("grpc-host"), viper.GetString("grpc-port"))
-	return &grpcServer{myServer, grpcServerEndpoint, grpcCAServer, tlsCertWatcher}, nil
+	return &grpcServer{
+		Server:             myServer,
+		grpcServerEndpoint: grpcServerEndpoint,
+		caService:          grpcCAServer,
+		tlsCertWatcher:     tlsCertWatcher,
+		serverMetrics:      grpcMetrics,
+	}, nil
 }
 
-func (g *grpcServer) setupPrometheus(reg *prometheus.Registry) {
-	grpcMetrics := grpc_prometheus.DefaultServerMetrics
-	grpcMetrics.EnableHandlingTimeHistogram()
-	reg.MustRegister(grpcMetrics, server.MetricLatency, server.RequestsCount)
-	grpc_prometheus.Register(g.Server)
+func (g *grpcServer) setupPrometheus() {
+	// InitializeMetrics must be called after all services are registered.
+	prometheus.MustRegister(g.serverMetrics)
+	g.serverMetrics.InitializeMetrics(g.Server)
 }
 
 func (g *grpcServer) startTCPListener(wg *sync.WaitGroup) {
@@ -271,7 +297,7 @@ func (g *grpcServer) ExposesGRPCTLS() bool {
 	return viper.IsSet("grpc-tls-certificate") && viper.IsSet("grpc-tls-key")
 }
 
-func createLegacyGRPCServer(cfg *config.FulcioConfig, unixDomainSocket string, v2Server gw.CAServer) (*grpcServer, error) {
+func createLegacyGRPCServer(cfg *config.FulcioConfig, unixDomainSocket string, v2Server gw.CAServer, grpcMetrics *grpc_prometheus.ServerMetrics) (*grpcServer, error) {
 	logger, opts := log.SetupGRPCLogging()
 
 	myServer := grpc.NewServer(grpc.UnaryInterceptor(
@@ -280,7 +306,7 @@ func createLegacyGRPCServer(cfg *config.FulcioConfig, unixDomainSocket string, v
 			middleware.UnaryRequestID(middleware.UseXRequestIDMetadataOption(true), middleware.XRequestMetadataLimitOption(128)),
 			grpc_zap.UnaryServerInterceptor(logger, opts...),
 			PassFulcioConfigThruContext(cfg),
-			grpc_prometheus.UnaryServerInterceptor,
+			grpcMetrics.UnaryServerInterceptor(),
 		)),
 		grpc.MaxRecvMsgSize(int(maxMsgSize)))
 
@@ -289,7 +315,12 @@ func createLegacyGRPCServer(cfg *config.FulcioConfig, unixDomainSocket string, v
 	// Register your gRPC service implementations.
 	gw_legacy.RegisterCAServer(myServer, legacyGRPCCAServer)
 
-	return &grpcServer{myServer, unixDomainSocket, v2Server, nil}, nil
+	return &grpcServer{
+		Server:             myServer,
+		grpcServerEndpoint: unixDomainSocket,
+		caService:          v2Server,
+		serverMetrics:      grpcMetrics,
+	}, nil
 }
 
 func panicRecoveryHandler(ctx context.Context, p any) error {

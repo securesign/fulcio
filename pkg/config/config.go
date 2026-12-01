@@ -23,12 +23,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -55,19 +57,13 @@ type verifierWithConfig struct {
 type bearerTokenTransport struct {
 	Transport http.RoundTripper
 	Token     string
-	IssuerURL string
 }
 
 func (t *bearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
-	parsedIssuer, err := url.Parse(t.IssuerURL)
-	if err != nil {
-		return nil, err
-	}
-	if req.URL.Host == parsedIssuer.Host {
+
+	if req.URL.Scheme == "https" {
 		req.Header.Set("Authorization", "Bearer "+t.Token)
-	} else {
-		return nil, fmt.Errorf("issuer URL host %s does not match request URL host %s", parsedIssuer.Host, req.URL.Host)
 	}
 	return t.Transport.RoundTrip(req)
 }
@@ -94,6 +90,11 @@ type FulcioConfig struct {
 	verifiers map[string][]*verifierWithConfig
 	// lru is an LRU cache of recently used verifiers for our meta issuers.
 	lru *lru.TwoQueueCache[string, []*verifierWithConfig]
+	// blockedCIDRs is a list of additional IP ranges to block in the OIDC HTTP client dialer.
+	blockedCIDRs []*net.IPNet
+	// allowedCIDRs is a list of IP ranges to explicitly allow in the OIDC HTTP client dialer,
+	// overriding hardcoded IP restrictions.
+	allowedCIDRs []*net.IPNet
 }
 
 type IssuerMetadata struct {
@@ -105,7 +106,7 @@ type IssuerMetadata struct {
 	// e.g "{{ .url }}/{{ .repository }}"
 	// or non-templated strings with token claim keys to be replaced,
 	// e.g "job_workflow_sha"
-	ExtensionTemplates certificate.Extensions `json:"ExtensionTemplates,omitempty" yaml:"extension-templates,omitempty"`
+	ExtensionTemplates certificate.Extensions `json:"ExtensionTemplates" yaml:"extension-templates,omitempty"`
 	// Template for the Subject Alternative Name extension
 	// It's typically the same value as Build Signer URI
 	SubjectAlternativeNameTemplate string `json:"SubjectAlternativeNameTemplate,omitempty" yaml:"subject-alternative-name-template,omitempty"`
@@ -138,6 +139,9 @@ type OIDCIssuer struct {
 	// Optional, the contact for the issuer team
 	// Usually it is a email
 	Contact string `json:"Contact,omitempty" yaml:"contact,omitempty"`
+	// Environment specifies whether this issuer is restricted to a specific environment
+	// (e.g. "staging" or "production"). If omitted, it is valid in all environments.
+	Environment string `json:"Environment,omitempty" yaml:"environment,omitempty"`
 
 	// CACert is an optional parameter that holds the CA certificate in PEM format.
 	// This is used to trust the TLS certificate signed by an internal CA when interacting
@@ -333,8 +337,8 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 
 	_, hasK8SIssuer := fc.GetIssuer(k8sIssuerURL)
 	_, isConfiguredOIDCIssuer := fc.OIDCIssuers[iss.IssuerURL]
-	isTrustedK8sIssuer := isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL
-	if iss.Type == IssuerTypeKubernetes && hasK8SIssuer && isTrustedK8sIssuer {
+	isTrustedK8sIssuer := iss.Type == IssuerTypeKubernetes && hasK8SIssuer && (isConfiguredOIDCIssuer || iss.IssuerURL == k8sIssuerURL)
+	if isTrustedK8sIssuer {
 		// Add the Kubernetes cluster's CA to the client's CA pool
 		certs, err := os.ReadFile(k8sCA)
 		if err != nil {
@@ -352,7 +356,6 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 				return &bearerTokenTransport{
 					Transport: transport,
 					Token:     string(tokenBytes),
-					IssuerURL: iss.IssuerURL,
 				}
 			}
 		} else {
@@ -364,6 +367,19 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 		}
 	}
 
+	allowPrivate := isConfiguredOIDCIssuer || isTrustedK8sIssuer
+	d, err := getSafeDialer(iss.IssuerURL, allowPrivate, fc.blockedCIDRs, fc.allowedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("failed to initialize default http transport")
+	}
+	transport = transport.Clone()
+	transport.DialContext = d.DialContext
+
 	if iss.CACert != "" {
 		rootCAs, _ := x509.SystemCertPool()
 		if rootCAs == nil {
@@ -373,15 +389,13 @@ func httpClientForIssuer(fc *FulcioConfig, iss OIDCIssuer) (*http.Client, error)
 			return nil, fmt.Errorf("failed to append custom CA cert for issuer URL %q", iss.IssuerURL)
 		}
 
-		transport := &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    rootCAs,
-				MinVersion: tls.VersionTLS12,
-			},
+		transport.TLSClientConfig = &tls.Config{
+			RootCAs:    rootCAs,
+			MinVersion: tls.VersionTLS12,
 		}
-		return noRedirectClient(&http.Client{Transport: transportProvider(transport)}), nil
 	}
-	return noRedirectClient(&http.Client{Transport: http.DefaultTransport}), nil
+
+	return noRedirectClient(&http.Client{Transport: transportProvider(transport)}), nil
 }
 
 func (fc *FulcioConfig) prepare() error {
@@ -628,8 +642,8 @@ func validateCIIssuerMetadata(fulcioConfig *FulcioConfig) error {
 
 	for _, ciIssuerMetadata := range fulcioConfig.CIIssuerMetadata {
 		v := reflect.ValueOf(ciIssuerMetadata.ExtensionTemplates)
-		for i := range v.NumField() {
-			s := v.Field(i).String()
+		for _, field := range v.Fields() {
+			s := field.String()
 			err := checkParse(s)
 			if err != nil {
 				return err
@@ -644,28 +658,95 @@ func validateCIIssuerMetadata(fulcioConfig *FulcioConfig) error {
 	return nil
 }
 
+type Option func(*FulcioConfig) error
+
+// WithBlockedCIDRs configures additional IP addresses or CIDR ranges that the OIDC
+// HTTP client dialer will block regardless of issuer type. Takes precedence over WithAllowedCIDRs.
+func WithBlockedCIDRs(cidrs []string) Option {
+	return func(fc *FulcioConfig) error {
+		nets, err := parseCIDRs(cidrs)
+		if err != nil {
+			return err
+		}
+		fc.blockedCIDRs = append(fc.blockedCIDRs, nets...)
+		return nil
+	}
+}
+
+// WithAllowedCIDRs configures IP addresses or CIDR ranges that the OIDC
+// HTTP client dialer will allow, overriding default IP restrictions (unless also matched by WithBlockedCIDRs).
+func WithAllowedCIDRs(cidrs []string) Option {
+	return func(fc *FulcioConfig) error {
+		nets, err := parseCIDRs(cidrs)
+		if err != nil {
+			return err
+		}
+		fc.allowedCIDRs = append(fc.allowedCIDRs, nets...)
+		return nil
+	}
+}
+
+func parseCIDRs(entries []string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, ipNet, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q: %w", entry, err)
+			}
+			nets = append(nets, ipNet)
+		} else {
+			ip := net.ParseIP(entry)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid IP or CIDR %q", entry)
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				nets = append(nets, &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)})
+			} else {
+				nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)})
+			}
+		}
+	}
+	return nets, nil
+}
+
 // Load a config from disk, or use defaults
-func Load(configPath string) (*FulcioConfig, error) {
+func Load(configPath string, opts ...Option) (*FulcioConfig, error) {
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		log.Logger.Infof("No config at %s, using defaults: %v", configPath, DefaultConfig)
-		config := DefaultConfig
-		if err := config.prepare(); err != nil {
+		cfg := *DefaultConfig
+		for _, opt := range opts {
+			if err := opt(&cfg); err != nil {
+				return nil, err
+			}
+		}
+		if err := cfg.prepare(); err != nil {
 			return nil, err
 		}
-		return config, nil
+		return &cfg, nil
 	}
 	b, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
-	return Read(b)
+	return Read(b, opts...)
 }
 
 // Read parses the bytes of a config
-func Read(b []byte) (*FulcioConfig, error) {
+func Read(b []byte, opts ...Option) (*FulcioConfig, error) {
 	config, err := parseConfig(b)
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
+	}
+
+	for _, opt := range opts {
+		if err := opt(config); err != nil {
+			return nil, err
+		}
 	}
 
 	err = validateConfig(config)
@@ -745,4 +826,115 @@ func issuerToChallengeClaim(issType IssuerType, challengeClaim string) string {
 	default:
 		return ""
 	}
+}
+
+// Inspired by https://github.com/stripe/smokescreen/blob/master/pkg/smokescreen/smokescreen.go
+var (
+	// currentNetRange is the RFC 1122 / RFC 6890 "Current network" block (0.0.0.0/8).
+	currentNetRange = net.IPNet{
+		IP:   net.IP{0, 0, 0, 0},
+		Mask: net.CIDRMask(8, 32),
+	}
+	// cgnatRange is the RFC 6598 Shared Address Space (100.64.0.0/10).
+	cgnatRange = net.IPNet{
+		IP:   net.IP{100, 64, 0, 0},
+		Mask: net.CIDRMask(10, 32),
+	}
+	// reservedClassERange is the RFC 1112 Class E / future use and broadcast block (240.0.0.0/4).
+	reservedClassERange = net.IPNet{
+		IP:   net.IP{240, 0, 0, 0},
+		Mask: net.CIDRMask(4, 32),
+	}
+	// nat64WellKnownRange is the RFC 6052 IPv6-to-IPv4 Well-Known Prefix (64:ff9b::/96).
+	nat64WellKnownRange = net.IPNet{
+		IP:   net.ParseIP("64:ff9b::"),
+		Mask: net.CIDRMask(96, 128),
+	}
+	// nat64LocalRange is the RFC 8215 Local-Use IPv4/IPv6 Translation Prefix (64:ff9b:1::/48).
+	nat64LocalRange = net.IPNet{
+		IP:   net.ParseIP("64:ff9b:1::"),
+		Mask: net.CIDRMask(48, 128),
+	}
+	// sixToFourRange is the RFC 3056 6to4 Prefix (2002::/16), which embeds IPv4 addresses.
+	sixToFourRange = net.IPNet{
+		IP:   net.ParseIP("2002::"),
+		Mask: net.CIDRMask(16, 128),
+	}
+	// teredoRange is the RFC 4380 Teredo Tunneling Prefix (2001::/32), which embeds IPv4 addresses.
+	teredoRange = net.IPNet{
+		IP:   net.ParseIP("2001::"),
+		Mask: net.CIDRMask(32, 128),
+	}
+)
+
+// getSafeDialer returns a net.Dialer that restricts connections to private, loopback,
+// link-local, and custom blocked IP addresses to prevent SSRF vulnerabilities when
+// fetching OIDC discovery documents and JWKS endpoints.
+// If the configured issuer URL is explicitly a local development hostname, loopback IP
+// restrictions are bypassed. If allowPrivate is true (for statically configured OIDCIssuers
+// and trusted Kubernetes issuers), private IP ranges are permitted unless matched by blockedCIDRs.
+// Any IP matching allowedCIDRs (and not matched by blockedCIDRs) is permitted, overriding
+// the hardcoded restrictions.
+func getSafeDialer(issURL string, allowPrivate bool, blockedCIDRs, allowedCIDRs []*net.IPNet) (*net.Dialer, error) {
+	u, err := url.Parse(issURL)
+	if err != nil {
+		return nil, err
+	}
+	h := u.Hostname()
+	allowLoopback := (h == "127.0.0.1" || h == "localhost" || h == "::1")
+
+	return &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		// ControlContext is called after the dialer has resolved the hostname via DNS,
+		// but before the TCP connection is actually established.
+		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("failed to parse IP address: %s", host)
+			}
+
+			// Applies regardless of issuer type, so it is checked before any
+			// of the allowances below.
+			for _, blockedNet := range blockedCIDRs {
+				if blockedNet.Contains(ip) {
+					return fmt.Errorf("connection to restricted IP %s is not allowed", ip.String())
+				}
+			}
+
+			for _, allowedNet := range allowedCIDRs {
+				if allowedNet.Contains(ip) {
+					return nil
+				}
+			}
+
+			if ip.IsLoopback() {
+				if !allowLoopback {
+					return fmt.Errorf("connection to loopback IP %s is not allowed", ip.String())
+				}
+				return nil
+			}
+
+			if !ip.IsGlobalUnicast() ||
+				currentNetRange.Contains(ip) ||
+				reservedClassERange.Contains(ip) ||
+				nat64WellKnownRange.Contains(ip) ||
+				nat64LocalRange.Contains(ip) ||
+				sixToFourRange.Contains(ip) ||
+				teredoRange.Contains(ip) {
+				return fmt.Errorf("connection to restricted IP %s is not allowed", ip.String())
+			}
+
+			if !allowPrivate && (ip.IsPrivate() || cgnatRange.Contains(ip)) {
+				return fmt.Errorf("connection to private IP %s is not allowed", ip.String())
+			}
+
+			return nil
+		},
+	}, nil
 }

@@ -19,48 +19,25 @@ import (
 	"context"
 	"crypto"
 	"crypto/fips140"
-	"crypto/sha256"
+	"crypto/mldsa"
 	"crypto/x509"
-	"encoding/asn1"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/sigstore/fulcio/pkg/identity"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
-	"github.com/sigstore/sigstore/pkg/cryptoutils/goodkey"
 )
 
-func MakeX509(ctx context.Context, principal identity.Principal, publicKey crypto.PublicKey) (*x509.Certificate, error) {
-	serialNumber, err := cryptoutils.GenerateSerialNumber()
-	if err != nil {
-		return nil, err
-	}
-
-	// RHTAS FIPS - DO NOT REMOVE
-	// ========================================
-	var skid []byte
-	if fips140.Enabled() {
-		skid, err = computeSKID(publicKey)
-	} else {
-		skid, err = cryptoutils.SKID(publicKey)
-	}
-	if err != nil {
-		return nil, err
-	}
-	// ========================================
-
+func MakeX509(ctx context.Context, principal identity.Principal) (*x509.Certificate, error) {
 	cert := &x509.Certificate{
-		SerialNumber: serialNumber,
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().Add(time.Minute * 10),
-		SubjectKeyId: skid,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
+		NotBefore:   time.Now(),
+		NotAfter:    time.Now().Add(time.Minute * 10),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
 	}
 
-	err = principal.Embed(ctx, cert)
-	if err != nil {
+	if err := principal.Embed(ctx, cert); err != nil {
 		return nil, ValidationError(err)
 	}
 
@@ -123,28 +100,21 @@ func VerifyCertChain(certs []*x509.Certificate, signer crypto.Signer) error {
 	}
 	// ========================================
 
-	return goodkey.ValidatePubKey(signer.Public())
-}
-
-// RHTAS FIPS - DO NOT REMOVE
-// ========================================
-type subjectPublicKeyInfo struct {
-	Algorithm        asn1.RawValue
-	SubjectPublicKey asn1.BitString
-}
-
-// computeSKID computes a Subject Key Identifier using SHA-256 (truncated to 20 bytes).
-func computeSKID(pub crypto.PublicKey) ([]byte, error) {
-	der, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, err
+	// Verify that the chain does not mix ML-DSA and non-ML-DSA keys or signatures
+	_, signerIsMLDSA := signer.Public().(*mldsa.PublicKey)
+	for _, c := range certs {
+		_, certIsMLDSA := c.PublicKey.(*mldsa.PublicKey)
+		if certIsMLDSA != signerIsMLDSA || isMLDSASignature(c.SignatureAlgorithm) != signerIsMLDSA {
+			return errors.New("certificate chain must not mix ML-DSA and non-ML-DSA keys or signatures")
+		}
 	}
-	var spki subjectPublicKeyInfo
-	if _, err := asn1.Unmarshal(der, &spki); err != nil {
-		return nil, err
-	}
-	hash := sha256.Sum256(spki.SubjectPublicKey.Bytes)
-	return hash[:20], nil
+	return nil
 }
 
-// ========================================
+func isMLDSASignature(alg x509.SignatureAlgorithm) bool {
+	switch alg {
+	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
+		return true
+	}
+	return false
+}

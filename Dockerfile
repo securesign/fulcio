@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.27.3@sha256:9048d5e7751706200eb1719c7dae0436950d362f29a1da91fa05e5c63867c60f AS builder
+# Debian 13 (Trixie) image to build binary for distroless/static-debian13
+FROM --platform=$BUILDPLATFORM golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80 AS builder
+ARG TARGETOS
+ARG TARGETARCH
 ENV APP_ROOT=/opt/app-root
 ENV GOPATH=$APP_ROOT
 
@@ -22,22 +25,60 @@ ADD go.mod go.sum $APP_ROOT/src/
 RUN go mod download
 
 # Add source code
-ADD ./ $APP_ROOT/src/
+ADD ./cmd/ $APP_ROOT/src/cmd/
+ADD ./pkg/ $APP_ROOT/src/pkg/
+ADD ./internal/ $APP_ROOT/src/internal/
+ADD ./main.go $APP_ROOT/src/main.go
 
-RUN go build -o server main.go
-RUN CGO_ENABLED=1 go build -gcflags "all=-N -l" -o server_debug main.go
+ARG SERVER_LDFLAGS
+# Build server for deployment
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} CGO_ENABLED=0 go build -trimpath -ldflags "${SERVER_LDFLAGS}" -o fulcio-server .
 
-# Multi-Stage production build
-FROM golang:1.27.3@sha256:9048d5e7751706200eb1719c7dae0436950d362f29a1da91fa05e5c63867c60f AS deploy
-
+# Production deployment build
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931 AS deploy
 # Retrieve the binary from the previous stage
-COPY --from=builder /opt/app-root/src/server /usr/local/bin/fulcio-server
+COPY --from=builder /opt/app-root/src/fulcio-server /usr/local/bin/fulcio-server
 # Set the binary as the entrypoint of the container
-ENTRYPOINT ["/usr/local/bin/fulcio-server", "serve"]
+ENTRYPOINT ["/usr/local/bin/fulcio-server"]
+CMD ["serve"]
 
-# debug compile options & debugger
-FROM deploy AS debug
-RUN go install github.com/go-delve/delve/cmd/dlv@v1.22.1
+# Local deployment build (includes a shell and curl)
+FROM golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80 AS local-deploy
+# Retrieve the binary from the previous stage
+COPY --from=builder /opt/app-root/src/fulcio-server /usr/local/bin/fulcio-server
+# Set the binary as the entrypoint of the container
+ENTRYPOINT ["/usr/local/bin/fulcio-server"]
+CMD ["serve"]
 
-# overwrite server and include debugger
-COPY --from=builder /opt/app-root/src/server_debug /usr/local/bin/fulcio-server
+# Cross-compile dlv for the debug stage
+FROM builder AS dlvbuilder
+ARG TARGETOS
+ARG TARGETARCH
+ENV APP_ROOT=/opt/app-root
+ENV GOPATH=$APP_ROOT
+# Create a directory where 'go install' may install the cross-compiled binary,
+# if the build and target platform differ.
+RUN mkdir -p /opt/app-root/bin/${TARGETOS}_${TARGETARCH}
+# Install dlv
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go install github.com/go-delve/delve/cmd/dlv@latest
+
+# Build debug binary
+FROM builder AS debug-builder
+ARG TARGETOS
+ARG TARGETARCH
+ARG SERVER_LDFLAGS
+# Build server for debugger with compiler optimizations disabled
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} CGO_ENABLED=0 go build -gcflags "all=-N -l" -trimpath -ldflags "${SERVER_LDFLAGS}" -o fulcio-server_debug .
+
+# Multi-stage debugger build
+FROM golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80 AS debug
+ARG TARGETOS
+ARG TARGETARCH
+# Copy dlv binary, either from bin/ when the build and target platform are the same, or
+# from bin/TARGETOS_TARGETARCH when the platforms are different.
+COPY --from=dlvbuilder /opt/app-root/bin/dlv* /opt/app-root/bin/${TARGETOS}_${TARGETARCH}/dlv* /usr/local/bin/
+# Overwrite server binary
+COPY --from=debug-builder /opt/app-root/src/fulcio-server_debug /usr/local/bin/fulcio-server
+# Set the binary as the entrypoint of the container
+ENTRYPOINT ["/usr/local/bin/fulcio-server"]
+CMD ["serve"]

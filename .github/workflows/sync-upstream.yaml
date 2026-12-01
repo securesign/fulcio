@@ -9,6 +9,8 @@ on:
         required: false
         default: ''
 
+permissions: {}
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -18,9 +20,11 @@ jobs:
         with:
           client-id: ${{ secrets.SYNC_APP_CLIENT_ID }}
           private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
 
-      - uses: securesign/actions/sync-upstream@main
+      - uses: securesign/actions/sync-upstream@291f53959802f9f718286fb0d3301f33066c746d
         with:
           token: ${{ steps.app-token.outputs.token }}
           upstream_repo: https://github.com/sigstore/fulcio

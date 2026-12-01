@@ -16,9 +16,16 @@
 package fileca
 
 import (
+	"crypto/mldsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sigstore/fulcio/pkg/test"
 )
 
 func TestValidLoadKeyPair(t *testing.T) {
@@ -29,16 +36,22 @@ func TestValidLoadKeyPair(t *testing.T) {
 		"openssl",
 		"intermediate-2",
 		"intermediate-3",
+		"mldsa",
 	}
 
 	for _, keypair := range keypairs {
-		keyPath := fmt.Sprintf("testdata/%s-key.pem", keypair)
-		certPath := fmt.Sprintf("testdata/%s-cert.pem", keypair)
+		t.Run(keypair, func(t *testing.T) {
+			if keypair == "mldsa" {
+				test.RequireMLDSA(t)
+			}
+			keyPath := fmt.Sprintf("testdata/%s-key.pem", keypair)
+			certPath := fmt.Sprintf("testdata/%s-cert.pem", keypair)
 
-		_, err := loadKeyPair(certPath, keyPath, testKeyPass)
-		if err != nil {
-			t.Errorf("Failed to load key pair of type %s: %v", keypair, err)
-		}
+			_, err := loadKeyPair(certPath, keyPath, testKeyPass)
+			if err != nil {
+				t.Errorf("Failed to load key pair of type %s: %v", keypair, err)
+			}
+		})
 	}
 }
 
@@ -59,6 +72,29 @@ func TestValidLoadKeyPairNoPassword(t *testing.T) {
 		if err != nil {
 			t.Errorf("Failed to load unencrypted key pair of type %s: %v", keypair, err)
 		}
+	}
+}
+
+func TestLoadUnencryptedMLDSAKey(t *testing.T) {
+	test.RequireMLDSA(t)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "key.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadUnencryptedKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !key.PublicKey().Equal(loaded.Public()) {
+		t.Fatal("loaded public key does not match")
 	}
 }
 
@@ -90,15 +126,21 @@ func TestInvalidLoadKeyPair(t *testing.T) {
 		"notca",
 		"mismatch",
 		"eku-chaining-violation",
+		"mldsa-mixed",
 	}
 
 	for _, keypair := range keypairs {
-		keyPath := fmt.Sprintf("testdata/%s-key.pem", keypair)
-		certPath := fmt.Sprintf("testdata/%s-cert.pem", keypair)
+		t.Run(keypair, func(t *testing.T) {
+			if keypair == "mldsa-mixed" {
+				test.RequireMLDSA(t)
+			}
+			keyPath := fmt.Sprintf("testdata/%s-key.pem", keypair)
+			certPath := fmt.Sprintf("testdata/%s-cert.pem", keypair)
 
-		_, err := loadKeyPair(certPath, keyPath, testKeyPass)
-		if err == nil {
-			t.Errorf("Expected invalid key pair of type %s to fail to load", keypair)
-		}
+			_, err := loadKeyPair(certPath, keyPath, testKeyPass)
+			if err == nil {
+				t.Errorf("Expected invalid key pair of type %s to fail to load", keypair)
+			}
+		})
 	}
 }

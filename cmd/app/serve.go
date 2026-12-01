@@ -18,6 +18,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -42,12 +43,13 @@ import (
 	"github.com/google/certificate-transparency-go/jsonclient"
 	grpcmw "github.com/grpc-ecosystem/go-grpc-middleware"
 	grpc_zap "github.com/grpc-ecosystem/go-grpc-middleware/logging/zap"
+	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	grpc_recovery "github.com/grpc-ecosystem/go-grpc-middleware/recovery"
 	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
-	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/sigstore/fulcio/internal/tlspolicy"
 	certauth "github.com/sigstore/fulcio/pkg/ca"
 	"github.com/sigstore/fulcio/pkg/ca/ephemeralca"
 	"github.com/sigstore/fulcio/pkg/ca/fileca"
@@ -70,6 +72,7 @@ import (
 	"goa.design/goa/v3/grpc/middleware"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	health "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -97,7 +100,7 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().String("gcp_private_ca_parent", "", "private ca parent: projects/<project>/locations/<location>/caPools/<caPool> (only used with --ca googleca)"+
 		"Optionally specify /certificateAuthorities/<caID>, which will bypass CA pool load balancing.")
 	cmd.Flags().String("hsm-caroot-id", "", "HSM ID for Root CA (only used with --ca pkcs11ca)")
-	cmd.Flags().String("ct-log-url", "http://localhost:6962/test", "host and path (with log prefix at the end) to the ct log")
+	cmd.Flags().String("ct-log-url", "http://localhost:6962/test", "host and path (with log prefix at the end) to the ct log, disabled when --experimental-enable-pqc is set")
 	cmd.Flags().String("ct-log-origin", "", "ct log origin name, if different from the URL")
 	cmd.Flags().String("ct-log-public-key-path", "", "Path to a PEM-encoded public key of the CT log, used to verify SCTs")
 	cmd.Flags().String("config-path", defaultConfigPath, "path to fulcio config yaml")
@@ -125,6 +128,10 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().Duration("read-header-timeout", 10*time.Second, "The time allowed to read the headers of the requests in seconds")
 	cmd.Flags().String("grpc-tls-certificate", "", "the certificate file to use for secure connections - only applies to grpc-port")
 	cmd.Flags().String("grpc-tls-key", "", "the private key file to use for secure connections (without passphrase) - only applies to grpc-port")
+	cmd.Flags().String("http-tls-certificate", "", "the certificate file to use for secure connections on the HTTP endpoint (two-listener mode) and the shared listener (duplex mode)")
+	cmd.Flags().String("http-tls-key", "", "the private key file to use for secure connections (without passphrase) on the HTTP endpoint (two-listener mode) and the shared listener (duplex mode)")
+	cmd.Flags().String("tls-min-version", "", "minimum TLS version for all serving paths (1.2 or 1.3); when unset defaults to 1.3. Lower to 1.2 for peers that cannot negotiate TLS 1.3.")
+	cmd.Flags().StringSlice("tls-cipher-suites", nil, "allowed TLS 1.2 cipher suite names (crypto/tls spelling) applied to all serving paths; empty keeps the crypto/tls default. Has no effect on TLS 1.3.")
 	cmd.Flags().Duration("idle-connection-timeout", 30*time.Second, "The time allowed for connections (HTTP or gRPC) to go idle before being closed by the server")
 	cmd.Flags().String("ct-log.tls-ca-cert", "", "Path to TLS CA certificate used to connect to ct-log")
 	cmd.Flags().String("hsm-key-label", "PKCS11CA", "HSM key label for PKCS11 CA")
@@ -136,7 +143,10 @@ func newServeCmd() *cobra.Command {
 		v1.PublicKeyDetails_PKIX_RSA_PKCS1V15_3072_SHA256,
 		v1.PublicKeyDetails_PKIX_RSA_PKCS1V15_4096_SHA256,
 		v1.PublicKeyDetails_PKIX_ED25519,
-	}), "the list of allowed client signing algorithms")
+	}), "the list of allowed client signing algorithms, defaults to ML-DSA when --experimental-enable-pqc is set")
+	cmd.Flags().Bool("experimental-enable-pqc", false, "enable experimental post-quantum (ML-DSA) certificate issuance")
+	cmd.Flags().StringSlice("oidc-blocked-cidrs", []string{}, "List of additional IP addresses or CIDR ranges to block when making OIDC discovery and JWKS requests (takes precedence over --oidc-allowed-cidrs)")
+	cmd.Flags().StringSlice("oidc-allowed-cidrs", []string{}, "List of IP addresses or CIDR ranges to allow when making OIDC discovery and JWKS requests, overriding default restrictions (overridden by --oidc-blocked-cidrs)")
 
 	// convert "http-host" flag to "host" and "http-port" flag to be "port"
 	cmd.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
@@ -189,6 +199,85 @@ func (rt *hostRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return inner.RoundTrip(req)
 }
 
+func resolveTLSPolicy() (tlspolicy.Policy, error) {
+	return tlspolicy.Resolve(viper.GetString("tls-min-version"), viper.GetStringSlice("tls-cipher-suites"))
+}
+
+// validateTLSFlags rejects a certificate supplied without its matching key on
+// either serving path before any listener starts. The minimum version and
+// cipher suite flags are validated by resolveTLSPolicy where the policy is
+// applied.
+func validateTLSFlags() error {
+	if viper.IsSet("grpc-tls-certificate") != viper.IsSet("grpc-tls-key") {
+		return fmt.Errorf("--grpc-tls-certificate and --grpc-tls-key must be set together")
+	}
+	if viper.IsSet("http-tls-certificate") != viper.IsSet("http-tls-key") {
+		return fmt.Errorf("--http-tls-certificate and --http-tls-key must be set together")
+	}
+	return nil
+}
+
+// pqcClientSigningAlgorithms are the default client signing algorithms when
+// --experimental-enable-pqc is set.
+var pqcClientSigningAlgorithms = []v1.PublicKeyDetails{
+	v1.PublicKeyDetails_ML_DSA_44,
+	v1.PublicKeyDetails_ML_DSA_65,
+	v1.PublicKeyDetails_ML_DSA_87,
+}
+
+// validatePQCClientSigningAlgorithms requires ML-DSA client signing algorithms
+// if and only if --experimental-enable-pqc is set.
+func validatePQCClientSigningAlgorithms(algorithms []v1.PublicKeyDetails, enablePQC bool) error {
+	if len(algorithms) == 0 {
+		return errors.New("--client-signing-algorithms must not be empty")
+	}
+	for _, algorithm := range algorithms {
+		details, err := signature.GetAlgorithmDetails(algorithm)
+		if err != nil {
+			return err
+		}
+		isMLDSA := details.GetKeyType() == signature.MLDSA
+		if isMLDSA && !enablePQC {
+			return fmt.Errorf("client signing algorithm %s requires --experimental-enable-pqc", algorithm)
+		}
+		if !isMLDSA && enablePQC {
+			return fmt.Errorf("--experimental-enable-pqc only allows ML-DSA client signing algorithms, got %s", algorithm)
+		}
+	}
+	return nil
+}
+
+// validatePQCCertificateAuthority requires an ML-DSA CA key if and only if
+// --experimental-enable-pqc is set.
+func validatePQCCertificateAuthority(ca certauth.CertificateAuthority, enablePQC bool) error {
+	isMLDSA := false
+	if swc, ok := ca.(certauth.SignerWithChain); ok {
+		_, signer := swc.GetSignerWithChain()
+		_, isMLDSA = signer.Public().(*mldsa.PublicKey)
+	}
+	if isMLDSA && !enablePQC {
+		return errors.New("ML-DSA CA keys require --experimental-enable-pqc")
+	}
+	if !isMLDSA && enablePQC {
+		return errors.New("--experimental-enable-pqc requires an ML-DSA CA key")
+	}
+	return nil
+}
+
+// resolveCTLogURL returns the CT log URL, which is disabled when
+// --experimental-enable-pqc is set.
+func resolveCTLogURL(enablePQC bool) (string, error) {
+	if !enablePQC {
+		return viper.GetString("ct-log-url"), nil
+	}
+	for _, flag := range []string{"ct-log-url", "ct-log-origin", "ct-log-public-key-path", "ct-log.tls-ca-cert"} {
+		if viper.IsSet(flag) && viper.GetString(flag) != "" {
+			return "", fmt.Errorf("--experimental-enable-pqc does not support a CT log, unset --%s", flag)
+		}
+	}
+	return "", nil
+}
+
 func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 	ctx := cmd.Context()
 	// If a config file is provided, modify the viper config to locate and read it
@@ -203,6 +292,10 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 	// Allow recognition of environment variables such as FULCIO_SERVE_CA etc.
 	viper.SetEnvPrefix(serveCmdEnvPrefix)
 	viper.AutomaticEnv()
+
+	if err := validateTLSFlags(); err != nil {
+		log.Logger.Fatal(err)
+	}
 
 	switch viper.GetString("ca") {
 	case "":
@@ -254,6 +347,16 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 		log.Logger.Fatalf("--ca=%s is not a valid selection. Try: pkcs11ca, googleca, fileca, or ephemeralca", viper.GetString("ca"))
 	}
 
+	enablePQC := viper.GetBool("experimental-enable-pqc")
+	// googleca and pkcs11ca do not support ML-DSA keys
+	if ca := viper.GetString("ca"); enablePQC && (ca == "googleca" || ca == "pkcs11ca") {
+		log.Logger.Fatalf("--ca=%s does not support --experimental-enable-pqc", ca)
+	}
+	logURL, err := resolveCTLogURL(enablePQC)
+	if err != nil {
+		log.Logger.Fatal(err)
+	}
+
 	// Setup the logger to dev/prod
 	log.ConfigureLogger(viper.GetString("log_type"))
 
@@ -265,6 +368,12 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 			log.Logger.Fatal(err)
 		}
 		algorithmConfig = append(algorithmConfig, algorithmValue)
+	}
+	if enablePQC && !viper.IsSet("client-signing-algorithms") {
+		algorithmConfig = pqcClientSigningAlgorithms
+	}
+	if err := validatePQCClientSigningAlgorithms(algorithmConfig, enablePQC); err != nil {
+		log.Logger.Fatal(err)
 	}
 	algorithmRegistry, err := signature.NewAlgorithmRegistryConfig(algorithmConfig)
 	if err != nil {
@@ -282,7 +391,10 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 		}
 	}
 
-	cfg, err := config.Load(cp)
+	cfg, err := config.Load(cp,
+		config.WithBlockedCIDRs(viper.GetStringSlice("oidc-blocked-cidrs")),
+		config.WithAllowedCIDRs(viper.GetStringSlice("oidc-allowed-cidrs")),
+	)
 	if err != nil {
 		log.Logger.Fatalf("error loading --config-path=%s: %v", cp, err)
 	}
@@ -309,7 +421,11 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 		watch := viper.GetBool("fileca-watch")
 		baseca, err = fileca.NewFileCA(certFile, keyFile, keyPass, watch)
 	case "ephemeralca":
-		baseca, err = ephemeralca.NewEphemeralCA()
+		if enablePQC {
+			baseca, err = ephemeralca.NewEphemeralMLDSACA()
+		} else {
+			baseca, err = ephemeralca.NewEphemeralCA()
+		}
 	case "kmsca":
 		var data []byte
 		data, err = os.ReadFile(filepath.Clean(viper.GetString("kms-cert-chain-path")))
@@ -335,9 +451,12 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 		log.Logger.Fatal(err)
 	}
 	defer baseca.Close()
+	if err := validatePQCCertificateAuthority(baseca, enablePQC); err != nil {
+		log.Logger.Fatal(err)
+	}
 
 	var ctClient *ctclient.LogClient
-	if logURL := viper.GetString("ct-log-url"); logURL != "" {
+	if logURL != "" {
 		opts := jsonclient.Options{
 			Logger: logAdaptor{logger: log.Logger},
 		}
@@ -409,16 +528,14 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 
 	httpServerEndpoint := fmt.Sprintf("%v:%v", viper.GetString("http-host"), viper.GetString("http-port"))
 
-	reg := prometheus.NewRegistry()
-
 	grpcServer, err := createGRPCServer(cfg, ctClient, baseca, algorithmRegistry, ip)
 	if err != nil {
 		log.Logger.Fatal(err)
 	}
-	grpcServer.setupPrometheus(reg)
+	grpcServer.setupPrometheus()
 	grpcServer.startTCPListener(&wg)
 
-	legacyGRPCServer, err := createLegacyGRPCServer(cfg, viper.GetString("legacy-unix-domain-socket"), grpcServer.caService)
+	legacyGRPCServer, err := createLegacyGRPCServer(cfg, viper.GetString("legacy-unix-domain-socket"), grpcServer.caService, grpcServer.serverMetrics)
 	if err != nil {
 		log.Logger.Fatal(err)
 	}
@@ -499,9 +616,41 @@ func duplexHealthz(_ context.Context, mux *runtime.ServeMux, endpoint string, op
 func StartDuplexServer(ctx context.Context, cfg *config.FulcioConfig, ctClient *ctclient.LogClient, baseca certauth.CertificateAuthority, algorithmRegistry *signature.AlgorithmRegistryConfig, host string, port, metricsPort int, ip identity.IssuerPool) error {
 	logger, opts := log.SetupGRPCLogging()
 
+	grpcMetrics := grpc_prometheus.NewServerMetrics(
+		grpc_prometheus.WithServerHandlingTimeHistogram(),
+	)
+
+	// Load the shared listener's TLS cert once at startup (rotating it needs a
+	// restart). The duplex gateway dials itself over the loopback to turn REST
+	// into gRPC, so when the listener speaks TLS that in-process dial has to use
+	// TLS too, or the REST endpoint can't reach its own gRPC backend.
+	var (
+		cert       tls.Certificate
+		policy     tlspolicy.Policy
+		tlsEnabled bool
+	)
+	if viper.IsSet("http-tls-certificate") && viper.IsSet("http-tls-key") {
+		var err error
+		cert, err = tls.LoadX509KeyPair(viper.GetString("http-tls-certificate"), viper.GetString("http-tls-key"))
+		if err != nil {
+			return fmt.Errorf("loading duplex TLS certificate: %w", err)
+		}
+		policy, err = resolveTLSPolicy()
+		if err != nil {
+			return err
+		}
+		tlsEnabled = true
+	}
+
+	loopbackCreds := insecure.NewCredentials()
+	if tlsEnabled {
+		/* #nosec G402 */ // InsecureSkipVerify is only used for the in-process loopback dial to the TLS-enabled duplex listener.
+		loopbackCreds = credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})
+	}
+
 	d := duplex.New(
 		port,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(loopbackCreds),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle: viper.GetDuration("idle-connection-timeout"),
 		}),
@@ -511,7 +660,7 @@ func StartDuplexServer(ctx context.Context, cfg *config.FulcioConfig, ctClient *
 			middleware.UnaryRequestID(middleware.UseXRequestIDMetadataOption(true), middleware.XRequestMetadataLimitOption(128)),
 			grpc_zap.UnaryServerInterceptor(logger, opts...),
 			PassFulcioConfigThruContext(cfg),
-			grpc_prometheus.UnaryServerInterceptor,
+			grpcMetrics.UnaryServerInterceptor(),
 		)),
 		grpc.MaxRecvMsgSize(int(maxMsgSize)),
 		runtime.WithForwardResponseOption(setResponseCodeModifier),
@@ -531,25 +680,41 @@ func StartDuplexServer(ctx context.Context, cfg *config.FulcioConfig, ctClient *
 		return fmt.Errorf("registering legacy grpc ca handler: %w", err)
 	}
 
-	// Prometheus
-	reg := prometheus.NewRegistry()
-	grpcMetrics := grpc_prometheus.DefaultServerMetrics
-	grpcMetrics.EnableHandlingTimeHistogram()
-	reg.MustRegister(grpcMetrics, server.MetricLatency, server.RequestsCount)
-	grpc_prometheus.Register(d.Server)
-
 	// Healthz
 	health.RegisterHealthServer(d.Server, grpcCAServer)
 	if err := d.RegisterHandler(ctx, duplexHealthz); err != nil {
 		return fmt.Errorf("registering healthz endpoint: %w", err)
 	}
 
-	// Register prometheus handle.
-	d.RegisterListenAndServeMetrics(metricsPort, false)
+	// Prometheus
+	// InitializeMetrics must be called after all services are registered.
+	prometheus.MustRegister(grpcMetrics)
+	grpcMetrics.InitializeMetrics(d.Server)
+
+	// Serve /metrics from the default registry instead of go-grpc-kit's
+	// RegisterListenAndServeMetrics, which registers a conflicting grpc_server_*
+	// collector on the default registry.
+	metricsServer := &http.Server{
+		Addr:              fmt.Sprintf(":%d", metricsPort),
+		Handler:           promhttp.Handler(),
+		ReadHeaderTimeout: viper.GetDuration("read-header-timeout"),
+	}
+	go func() {
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Logger.Fatalf("metrics server: %v", err)
+		}
+	}()
 
 	lis, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
 		return fmt.Errorf("creating listener: %w", err)
+	}
+
+	// Wrap the shared listener with TLS when configured so the duplex server
+	// negotiates HTTP/2 (required by gRPC) over TLS via ALPN.
+	if tlsEnabled {
+		lis = tls.NewListener(lis, policy.ServerConfig(cert, tlspolicy.ALPNProtocols))
+		logger.Info("Duplex server TLS enabled")
 	}
 	logger.Info("Starting duplex server...")
 	if err := d.Serve(ctx, lis); err != nil {
