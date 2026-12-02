@@ -19,10 +19,8 @@ package pkcs11ca
 
 import (
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 
@@ -44,9 +42,9 @@ type PKCS11CA struct {
 
 func NewPKCS11CA(params Params) (*PKCS11CA, error) {
 	pkcs11ca := &PKCS11CA{}
-	p11Ctx, err := loadPKCS11Context(params.ConfigPath)
+	p11Ctx, err := crypto11.ConfigureFromFile(params.ConfigPath)
 	if err != nil {
-		return nil, fmt.Errorf("configuring PKCS#11: %w", err)
+		return nil, err
 	}
 
 	var cert *x509.Certificate
@@ -82,29 +80,15 @@ func NewPKCS11CA(params Params) (*PKCS11CA, error) {
 	}
 	signer, err := p11Ctx.FindKeyPair(nil, []byte(keyLabel))
 	if err != nil {
-		return nil, fmt.Errorf("finding key pair with label %q: %w", keyLabel, err)
+		return nil, err
+	}
+	if signer == nil {
+		return nil, errors.New("cannot find private key")
 	}
 
 	sc := ca.SignerCerts{Signer: signer, Certs: []*x509.Certificate{cert}}
 	pkcs11ca.SignerWithChain = &sc
 
 	return pkcs11ca, nil
-}
 
-// loadPKCS11Context reads a crypto11 JSON config and calls Configure directly,
-// bypassing ConfigureFromFile's file-permission check. The config file is
-// typically mounted from a Kubernetes Secret whose mode the caller controls
-// at the volume level rather than the filesystem level.
-func loadPKCS11Context(configPath string) (*crypto11.Context, error) {
-	f, err := os.Open(filepath.Clean(configPath))
-	if err != nil {
-		return nil, fmt.Errorf("could not open config file %s: %w", configPath, err)
-	}
-	defer f.Close()
-
-	cfg := &crypto11.Config{}
-	if err := json.NewDecoder(f).Decode(cfg); err != nil {
-		return nil, fmt.Errorf("could not decode config file: %w", err)
-	}
-	return crypto11.Configure(cfg)
 }
