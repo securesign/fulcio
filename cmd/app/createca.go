@@ -21,14 +21,13 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/eclipse-keypont/crypto11/v2"
+	"github.com/eclipse-keypont/crypto11"
 	"github.com/sigstore/fulcio/pkg/log"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/spf13/cobra"
@@ -74,7 +73,7 @@ func runCreateCACmd(cmd *cobra.Command, args []string) { //nolint: revive
 	}
 
 	log.Logger.Info("binding to PKCS11 HSM")
-	p11Ctx, err := loadPKCS11Context(viper.GetString("pkcs11-config-path"))
+	p11Ctx, err := crypto11.ConfigureFromFile(viper.GetString("pkcs11-config-path"))
 	if err != nil {
 		log.Logger.Fatal(err)
 	}
@@ -97,6 +96,10 @@ func runCreateCACmd(cmd *cobra.Command, args []string) { //nolint: revive
 	privKey, err := p11Ctx.FindKeyPair(nil, []byte(LABEL))
 	if err != nil {
 		log.Logger.Fatal(err)
+	}
+
+	if privKey == nil {
+		log.Logger.Fatalf("no key pair was found matching label %q", LABEL)
 	}
 
 	pubKey := privKey.Public()
@@ -170,22 +173,4 @@ func runCreateCACmd(cmd *cobra.Command, args []string) { //nolint: revive
 		certOut.Close()
 		log.Logger.Info("root CA saved to file: ", viper.GetString("out"))
 	}
-}
-
-// loadPKCS11Context reads a crypto11 config file and calls Configure directly,
-// bypassing ConfigureFromFile's file-permission check. The createca command is
-// a one-shot ceremony tool whose config file is typically written by a shell
-// script (e.g. cat > /tmp/c.conf) where the caller may not control the umask.
-func loadPKCS11Context(configPath string) (*crypto11.Context, error) {
-	f, err := os.Open(filepath.Clean(configPath))
-	if err != nil {
-		return nil, fmt.Errorf("could not open config file: %w", err)
-	}
-	defer f.Close()
-
-	cfg := &crypto11.Config{}
-	if err := json.NewDecoder(f).Decode(cfg); err != nil {
-		return nil, fmt.Errorf("could not decode config file: %w", err)
-	}
-	return crypto11.Configure(cfg)
 }
