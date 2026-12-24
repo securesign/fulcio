@@ -21,6 +21,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/fips140"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
@@ -114,6 +115,8 @@ func loadUnencryptedKey(keyPath string) (crypto.Signer, error) {
 		case *rsa.PrivateKey:
 			key = k
 		case ed25519.PrivateKey:
+			key = k
+		case *mldsa.PrivateKey:
 			key = k
 		default:
 			return nil, errors.New("fileca: unsupported key type in PKCS#8 container")

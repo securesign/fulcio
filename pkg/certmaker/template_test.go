@@ -23,6 +23,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -228,6 +229,11 @@ func TestDeterminePublicKeyAlgorithm(t *testing.T) {
 			name:      "Ed25519 key",
 			publicKey: ed25519Key,
 			want:      3, // x509.Ed25519
+		},
+		{
+			name:      "ML-DSA key",
+			publicKey: (*mldsa.PublicKey)(nil),
+			want:      x509.MLDSA,
 		},
 		{
 			name:      "Unknown key type",

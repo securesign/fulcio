@@ -17,9 +17,8 @@ services:
   fulcio-server:
     build:
       context: .
-      target: "deploy"
+      target: "local-deploy"
     command: [
-      "fulcio-server",
       "serve",
       "--host=0.0.0.0",
       "--port=5555",
@@ -98,7 +97,7 @@ services:
     ports:
       - "6962:6962"
   ct-read:
-    image: nginx:1.31.2@sha256:ec4ed8b5299e5e90694af7750eb6dffd2627317d30544d056b0371f8082f7bce
+    image: nginx:1.31.8@sha256:165ddde8751e75a1c907d24ef10d9f6deb08b57e0fe56caf67512486aff76d82
     volumes:
       - ctStorage:/usr/share/nginx/html
     user: root

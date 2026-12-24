@@ -35,7 +35,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -68,9 +68,8 @@ jobs:
                 echo "Creating new issue for $issuer_url"
                 gh issue create \
                   --title "$ISSUE_TITLE" \
-                  --body "The well-known OIDC configuration endpoint for \`${issuer_url}\` returned a non-200 status code: **${status_code}**. Please investigate if the provider is down or if the configuration needs to be updated. Endpoint checked: \`${config_url}\`" \
-                  --label "bug" \
-                  --assignee "sigstore/fulcio-codeowners"
+                  --body "The well-known OIDC configuration endpoint for \`${issuer_url}\` returned a non-200 status code: **${status_code}**. @sigstore/fulcio-codeowners - Please investigate if the provider is down or if the configuration needs to be updated. Endpoint checked: \`${config_url}\`" \
+                  --label "bug"
               else
                 echo "An open issue (#$EXISTING_ISSUE) already exists for $issuer_url"
               fi
