@@ -33,12 +33,12 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/cors"
+	"github.com/securesign/sigstore-observability-instrumentation/tracing"
 	gw "github.com/sigstore/fulcio/pkg/generated/protobuf"
 	legacy_gw "github.com/sigstore/fulcio/pkg/generated/protobuf/legacy"
 	"github.com/sigstore/fulcio/pkg/log"
 	"github.com/sigstore/fulcio/pkg/server"
 	"github.com/spf13/viper"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -102,7 +102,7 @@ func createHTTPServer(ctx context.Context, serverEndpoint string, grpcServer, le
 	// enable CORS
 	// cors.Default() configures to accept requests for all domains
 	handler = cors.Default().Handler(handler)
-	handler = otelhttp.NewHandler(handler, "fulcio-http")
+	handler = tracing.NewHandler(handler, "fulcio-server")
 
 	api := http.Server{
 		Addr:    serverEndpoint,
