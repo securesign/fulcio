@@ -33,6 +33,7 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/cors"
+	"github.com/securesign/sigstore-observability-instrumentation/tracing"
 	"github.com/sigstore/fulcio/internal/tlspolicy"
 	gw "github.com/sigstore/fulcio/pkg/generated/protobuf"
 	legacy_gw "github.com/sigstore/fulcio/pkg/generated/protobuf/legacy"
@@ -102,6 +103,7 @@ func createHTTPServer(ctx context.Context, serverEndpoint string, grpcServer, le
 	// enable CORS
 	// cors.Default() configures to accept requests for all domains
 	handler = cors.Default().Handler(handler)
+	handler = tracing.NewHandler(handler, "fulcio-server")
 
 	api := http.Server{
 		Addr:    serverEndpoint,

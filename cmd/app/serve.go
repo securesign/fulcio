@@ -49,6 +49,7 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/securesign/sigstore-observability-instrumentation/tracing"
 	"github.com/sigstore/fulcio/internal/tlspolicy"
 	certauth "github.com/sigstore/fulcio/pkg/ca"
 	"github.com/sigstore/fulcio/pkg/ca/ephemeralca"
@@ -487,11 +488,12 @@ func runServeCmd(cmd *cobra.Command, args []string) { //nolint: revive
 			}
 			httpClient = &http.Client{
 				Timeout:   30 * time.Second,
-				Transport: transport,
+				Transport: tracing.NewTransport(transport),
 			}
 		} else {
 			httpClient = &http.Client{
-				Timeout: 30 * time.Second,
+				Timeout:   30 * time.Second,
+				Transport: tracing.NewTransport(http.DefaultTransport),
 			}
 		}
 		if origin := viper.GetString("ct-log-origin"); origin != "" {
@@ -650,6 +652,7 @@ func StartDuplexServer(ctx context.Context, cfg *config.FulcioConfig, ctClient *
 
 	d := duplex.New(
 		port,
+		tracing.GRPCServerOption(),
 		grpc.WithTransportCredentials(loopbackCreds),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle: viper.GetDuration("idle-connection-timeout"),
